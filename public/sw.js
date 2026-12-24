@@ -1,6 +1,6 @@
-const CACHE = 'tarbiyah-static-v03';
+const CACHE = 'tarbiyah-static-v04';
 const OFFLINE = '/offline.html';
-const STATIC = [OFFLINE, '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-maskable.png', '/icon.svg'];
+const STATIC = [OFFLINE, '/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-maskable.png', '/icon.svg'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(STATIC)).then(() => self.skipWaiting()));
 });
@@ -10,6 +10,11 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const req = event.request, url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api')) return;
+  // Legacy installed PWAs may still request the original manifest URL.
+  if (url.pathname === '/manifest.webmanifest') {
+    event.respondWith(fetch('/api/pwa/manifest.webmanifest', {cache:'no-store'}).catch(() => fetch(req, {cache:'no-store'})));
+    return;
+  }
   if (req.mode === 'navigate') {
     event.respondWith(fetch(req, {cache:'no-store'}).catch(() => caches.match(OFFLINE)));
     return;

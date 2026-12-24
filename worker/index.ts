@@ -2,6 +2,7 @@ import {Hono, type Context} from 'hono';
 import {getCookie,setCookie,deleteCookie} from 'hono/cookie';
 import {today,validDate,weekStart,plusDays} from '../shared/dates';
 import {surahs} from '../shared/surahs';
+import {makeLauncherIcon,brandingVersion} from './pwa-icons';
 type Env={DB:D1Database;ADMIN_USERNAME:string;ADMIN_PASSWORD:string;APP_SECRET:string};
 type Auth={role:'admin'|'group';group?:string;version?:number;exp:number};
 type AppEnv={Bindings:Env;Variables:{auth:Auth}};
@@ -42,6 +43,42 @@ function validLogo(value:unknown):string|null {
   }catch{throw fail('Logo PNG tidak valid atau dimensinya terlalu besar.');}return value;
 }
 app.get('/api/branding',async c=>c.json(await getBranding(c)));
+// Public manifest and launcher images use only the already-public admin branding.
+// Keep all routes inside /api so the existing Cloudflare assets configuration works.
+const launcherIcons={
+  'icon-192.png':{size:192,maskable:false,file:'/icons/icon-192.png'},
+  'icon-512.png':{size:512,maskable:false,file:'/icons/icon-512.png'},
+  'icon-maskable.png':{size:512,maskable:true,file:'/icons/icon-maskable.png'},
+} as const;
+app.get('/api/pwa/manifest.webmanifest',async c=>{
+  const {logo,color}=await getBranding(c),version=await brandingVersion(logo,color);
+  const manifest={
+    id:'/',name:'ABSENSI TARBIYAH',short_name:'Tarbiyah',
+    description:'DPC Wahdah Islamiyah Kabaena Barat',lang:'id',
+    start_url:'/',scope:'/',display:'standalone',
+    background_color:'#f5f7f6',theme_color:/^#[0-9a-f]{6}$/i.test(color)?color:defaultBranding.color,
+    icons:Object.entries(launcherIcons).map(([key,icon])=>({
+      src:logo?'/api/pwa/'+key+'?v='+version:icon.file,
+      sizes:icon.size+'x'+icon.size,type:'image/png',purpose:icon.maskable?'maskable':'any',
+    })),
+  };
+  return new Response(JSON.stringify(manifest),{headers:{'Content-Type':'application/manifest+json; charset=utf-8','Cache-Control':'no-store'}});
+});
+app.get('/api/pwa/:file',async c=>{
+  const file=c.req.param('file');
+  if(!Object.prototype.hasOwnProperty.call(launcherIcons,file))throw fail('Ikon tidak ditemukan.',404);
+  const icon=launcherIcons[file as keyof typeof launcherIcons],{logo}=await getBranding(c);
+  if(!logo)return c.redirect(icon.file,302);
+  try{
+    const png=await makeLauncherIcon(logo,icon.size,icon.maskable);
+    return new Response(png,{headers:{'Content-Type':'image/png','Cache-Control':'no-store'}});
+  }catch(e){
+    // Retain installability if a pre-existing stored image is damaged.
+    console.warn('Unable to render stored PWA logo:',(e as Error).message);
+    return c.redirect(icon.file,302);
+  }
+});
+
 app.get('/api/public/groups',async c=>c.json(await rows(c,'SELECT g.id,g.name,t.name teacher FROM groups g JOIN teachers t ON t.id=g.teacher_id WHERE g.active=1 ORDER BY g.name')));
 app.post('/api/login/admin',async c=>{const b=await body(c);const u=req(b.username,'Nama pengguna'),p=req(b.password,'Password',500);const ip=c.req.header('CF-Connecting-IP')||'local';await throttle(c,'admin-ip:'+ip,12);await throttle(c,'admin-total',30);
 if(!c.env.ADMIN_USERNAME||!c.env.ADMIN_PASSWORD||c.env.ADMIN_PASSWORD.length<16||c.env.ADMIN_PASSWORD.startsWith('GANTI_'))throw fail('Akun administrator belum disiapkan.',503);

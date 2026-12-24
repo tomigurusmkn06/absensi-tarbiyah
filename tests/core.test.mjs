@@ -1,3 +1,4 @@
+import {inflateSync} from 'node:zlib';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -128,4 +129,50 @@ test('CRUD pengajar, kelompok, peserta dan laporan; arsip aman, pulihkan, isolas
   assert.equal(detail.members.find(x=>x.id===m).present,1);
   const audit=(await request('/admin/audit',undefined,admin)).value;
   for(const action of ['teacher.edit','teacher.archive','teacher.restore','group.edit','group.archive','group.restore','member.edit','member.archive','member.restore','meeting.archive','meeting.restore'])assert.ok(audit.some(x=>x.action===action),action);
+});
+
+test('PWA manifest dan ikon publik mengikuti logo admin, dengan ukuran yang benar',async()=>{
+  const base='https://example.test';
+  const read=path=>app.request(base+path,{},env);
+  let response=await read('/api/pwa/manifest.webmanifest');
+  assert.equal(response.status,200);
+  assert.match(response.headers.get('content-type'),/application\/manifest\+json/);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  const before=await response.json();
+  assert.equal(before.id,'/');assert.equal(before.scope,'/');assert.equal(before.start_url,'/');
+  assert.equal(before.icons[0].src,'/icons/icon-192.png');
+  const fallback=await read('/api/pwa/icon-192.png');assert.equal(fallback.status,302);assert.equal(fallback.headers.get('location'),'/icons/icon-192.png');
+  const logo='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFAAAAAoCAYAAABpYH0BAAAAfUlEQVR4nO3WsQ2AMAwAQcIIWYztWJeMkOIKhPirXVgvFx7HxryvZzfzZ+fbC3xdAVEBUQFRAVEB0ehNMV0gKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiBaHZQEO5+JcOcAAAAASUVORK5CYII=';
+  const other='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFAAAAAoCAYAAABpYH0BAAAAfUlEQVR4nO3WsQ2AMAwAQcIqaZidJckIKa5AiL/ahfVy4XFs3PN6djN/dr69wNcVEBUQFRAVEBUQjd4U0wWiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqICogKiAqIFaDkEN/6WrDAAAAAASUVORK5CYII=';
+  await request('/admin/branding',{color:'#123456',logo},admin);
+  const manifest=await (await read('/api/pwa/manifest.webmanifest')).json();
+  assert.equal(manifest.theme_color,'#123456');assert.equal(manifest.display,'standalone');assert.equal(manifest.icons.length,3);
+  const rgbAt=(png,x,y)=>{
+    const width=png.readUInt32BE(16),row=width*3+1,parts=[];
+    for(let offset=8;offset+12<=png.length;){const n=png.readUInt32BE(offset),type=png.toString('ascii',offset+4,offset+8);if(type==='IDAT')parts.push(png.subarray(offset+8,offset+8+n));offset+=12+n;}
+    const scan=inflateSync(Buffer.concat(parts));
+    assert.equal(scan[row*y],1);
+    const out=[0,0,0];
+    for(let i=0;i<=x;i++)for(let c=0;c<3;c++)out[c]=(out[c]+scan[row*y+1+i*3+c])&255;
+    return out;
+  };
+  for(const icon of manifest.icons){
+    assert.match(icon.src,/^\/api\/pwa\/icon-/);
+    const r=await read(icon.src);assert.equal(r.status,200,icon.src);assert.equal(r.headers.get('content-type'),'image/png');assert.equal(r.headers.get('cache-control'),'no-store');
+    const png=Buffer.from(await r.arrayBuffer()),size=Number(icon.sizes.split('x')[0]);
+    assert.equal(png.readUInt32BE(16),size);assert.equal(png.readUInt32BE(20),size);
+    assert.deepEqual(rgbAt(png,0,0),[255,255,255]);
+    assert.deepEqual(rgbAt(png,Math.floor(size/2),Math.floor(size/2)),[18,150,79]);
+    assert.deepEqual(rgbAt(png,2,Math.floor(size/2)),[255,255,255]);
+    if(icon.purpose==='maskable')assert.deepEqual(rgbAt(png,Math.floor(size*0.19),Math.floor(size/2)),[255,255,255]);
+  }
+  // A color/logo change changes the image URL, preventing stale HTTP icon reuse.
+  await request('/admin/branding',{color:'#654321',logo:other},admin);
+  const updated=await (await read('/api/pwa/manifest.webmanifest')).json();
+  assert.notEqual(updated.icons[0].src,manifest.icons[0].src);
+  const changed=Buffer.from(await (await read(updated.icons[0].src)).arrayBuffer());
+  assert.deepEqual(rgbAt(changed,96,96),[170,35,40]);
+  assert.equal((await read('/api/pwa/invalid.png')).status,404);
+  await request('/admin/branding',{color:'#065F46',logo:null},admin);
+  assert.equal((await (await read('/api/pwa/manifest.webmanifest')).json()).icons[0].src,'/icons/icon-192.png');
 });
