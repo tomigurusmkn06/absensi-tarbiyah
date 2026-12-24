@@ -1,0 +1,14 @@
+PRAGMA foreign_keys=ON;
+CREATE TABLE teachers(id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE groups(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, teacher_id TEXT NOT NULL REFERENCES teachers(id), leader TEXT NOT NULL, weekday INTEGER NOT NULL CHECK(weekday BETWEEN 1 AND 7), meeting_time TEXT NOT NULL, pin_hash TEXT NOT NULL, pin_version INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN(0,1)), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE members(id TEXT PRIMARY KEY, name TEXT NOT NULL, gender TEXT NOT NULL CHECK(gender IN('L','P')), phone TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE memberships(id TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id), group_id TEXT NOT NULL REFERENCES groups(id), joined_on TEXT NOT NULL, ended_on TEXT CHECK(ended_on IS NULL OR ended_on > joined_on));
+CREATE UNIQUE INDEX one_active_membership ON memberships(member_id) WHERE ended_on IS NULL;
+CREATE INDEX membership_group_date ON memberships(group_id,joined_on,ended_on);
+CREATE TABLE meetings(id TEXT PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id), week_start TEXT NOT NULL, meeting_date TEXT NOT NULL, teacher_name TEXT NOT NULL, reporter TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN('held','cancelled')), surah INTEGER, verse INTEGER, material TEXT, notes TEXT, reason TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(group_id,week_start),CHECK(state='held' OR length(trim(reason))>0));
+CREATE INDEX meeting_group_date ON meetings(group_id,meeting_date);
+CREATE TABLE attendance(meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, member_id TEXT NOT NULL REFERENCES members(id), status TEXT NOT NULL CHECK(status IN('H','S','I','A')), PRIMARY KEY(meeting_id,member_id));
+CREATE INDEX attendance_member ON attendance(member_id);
+CREATE TABLE audit_logs(id TEXT PRIMARY KEY, group_id TEXT REFERENCES groups(id), actor TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX audit_group ON audit_logs(group_id,created_at);
+CREATE TABLE login_attempts(key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, attempts INTEGER NOT NULL);
