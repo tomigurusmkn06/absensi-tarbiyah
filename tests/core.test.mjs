@@ -6,7 +6,7 @@ import {build} from 'esbuild';
 const bundle=await build({entryPoints:['worker/index.ts'],bundle:true,platform:'node',format:'esm',write:false});
 const {default:app}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 class DB {
-  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
+  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
   prepare(sql){const db=this.db;return {bind(...args){const s=db.prepare(sql);return {async all(){return{results:s.all(...args)}},async first(){return s.get(...args)||null},async run(){return s.run(...args)}}}}}
   async batch(stmts){this.db.exec('BEGIN');try{const out=[];for(const s of stmts)out.push(await s.run());this.db.exec('COMMIT');return out;}catch(e){this.db.exec('ROLLBACK');throw e;}}
 }
@@ -71,4 +71,61 @@ test('pendataan, PIN, absensi, koreksi, pembatalan, perpindahan dan pembatasan d
   await request('/portal/overview',undefined,group,401);
   const audit=(await request('/admin/audit',undefined,admin)).value;
   assert.ok(audit.some(x=>x.action==='branding.update'));assert.ok(audit.some(x=>x.action==='meeting.edit'));assert.ok(audit.some(x=>x.action==='member.transfer'));
+});
+
+test('CRUD pengajar, kelompok, peserta dan laporan; arsip aman, pulihkan, isolasi portal',async()=>{
+  const t=(await request('/admin/teachers',{name:'Pengajar CRUD'},admin,201)).value.id;
+  const t2=(await request('/admin/teachers',{name:'Pengajar Pengganti'},admin,201)).value.id;
+  const g=(await request('/admin/groups',{name:'Kelompok CRUD',leader:'Ketua CRUD',teacher_id:t,weekday:2,meeting_time:'19:00',pin:'634172'},admin,201)).value.id;
+  const g2=(await request('/admin/groups',{name:'Kelompok CRUD 2',leader:'Ketua CRUD 2',teacher_id:t2,weekday:4,meeting_time:'18:00',pin:'643172'},admin,201)).value.id;
+  const a=(await request('/login/group',{group:g,pin:'634172'})).cookie;
+  const b=(await request('/login/group',{group:g2,pin:'643172'})).cookie;
+  await request('/admin/teachers/'+t+'/update',{name:'Pengajar CRUD Ubah',phone:'08123456789'},admin);
+  await request('/admin/teachers/'+t+'/archive',{},admin,409);
+  await request('/admin/groups/'+g+'/update',{name:'Kelompok CRUD Ubah',teacher_id:t,leader:'Ketua Baru',weekday:5,meeting_time:'20:00'},admin);
+  assert.equal((await request('/portal/overview',undefined,a)).value.group.leader,'Ketua Baru');
+  const m=(await request('/portal/members',{name:'Anggota CRUD',gender:'L',joined_on:past(21)},a,201)).value.id;
+  const same=(await request('/portal/members',{name:'Anggota Hari Ini',gender:'P',joined_on:current},a,201)).value.id;
+  await request('/admin/groups/'+g+'/archive',{},admin,409);
+  await request('/portal/members/'+m+'/archive',{},b,404);
+  await request('/portal/members/'+m+'/update',{name:'Nama Salah',gender:'L'},b,404);
+  await request('/portal/members/'+m+'/update',{name:'Anggota Ubah',gender:'P',phone:'081234567890',joined_on:past(21)},a);
+  const meeting=(await request('/portal/meetings',{meeting_date:past(14),state:'held',surah:1,verse:7,material:'Akhlak',attendance:[{member_id:m,status:'H'}]},a)).value;
+  await request('/portal/meetings/'+meeting.id+'/archive',{reason:'Laporan salah'},b,404);
+  await request('/portal/meetings/'+meeting.id+'/archive',{reason:''},a,400);
+  await request('/portal/meetings/'+meeting.id+'/archive',{reason:'Laporan salah'},a);
+  let detail=(await request('/portal/overview',undefined,a)).value;
+  assert.equal(detail.meetings.length,0);assert.equal(detail.deletedMeetings.length,1);assert.equal(detail.members.find(x=>x.id===m).total,0);
+  await request('/portal/meetings',{meeting_date:past(14),state:'cancelled',reason:'Libur'},a,409);
+  await request('/portal/meetings/'+meeting.id+'/restore',{},a);
+  detail=(await request('/portal/overview',undefined,a)).value;
+  assert.equal(detail.meetings.length,1);assert.equal(detail.deletedMeetings.length,0);assert.equal(detail.members.find(x=>x.id===m).present,1);
+  await request('/portal/members/'+m+'/archive',{},a);
+  await request('/portal/members/'+same+'/archive',{},a);
+  detail=(await request('/portal/overview',undefined,a)).value;
+  assert.equal(detail.members.filter(x=>!x.archived_on).length,0);
+  assert.equal(detail.members.find(x=>x.id===m).total,1);
+  assert.equal((await request('/portal/roster?date='+current,undefined,a)).value.members.length,0);
+  assert.equal((await request('/portal/roster?date='+past(14),undefined,a)).value.members.length,1);
+  await request('/portal/members/'+m+'/restore',{},a);
+  await request('/admin/members/'+same+'/restore',{},admin);
+  assert.equal((await request('/portal/roster?date='+current,undefined,a)).value.members.length,2);
+  assert.equal((await request('/admin/members/'+m+'/history',undefined,admin)).value.attendance.length,1);
+  await request('/admin/members/'+m+'/archive',{},admin);
+  await request('/admin/members/'+same+'/archive',{},admin);
+  await request('/admin/groups/'+g+'/archive',{},admin);
+  assert.equal((await request('/public/groups')).value.some(x=>x.id===g),false);
+  await request('/portal/overview',undefined,a,401);
+  await request('/login/group',{group:g,pin:'634172'},'',401);
+  await request('/admin/teachers/'+t+'/archive',{},admin);
+  await request('/admin/groups/'+g+'/restore',{},admin,409);
+  await request('/admin/teachers/'+t+'/restore',{},admin);
+  await request('/admin/groups/'+g+'/restore',{},admin);
+  await request('/admin/members/'+m+'/restore',{},admin);
+  const newSession=(await request('/login/group',{group:g,pin:'634172'})).cookie;
+  detail=(await request('/portal/overview',undefined,newSession)).value;
+  assert.equal(detail.members.find(x=>x.id===m).archived_on,null);
+  assert.equal(detail.members.find(x=>x.id===m).present,1);
+  const audit=(await request('/admin/audit',undefined,admin)).value;
+  for(const action of ['teacher.edit','teacher.archive','teacher.restore','group.edit','group.archive','group.restore','member.edit','member.archive','member.restore','meeting.archive','meeting.restore'])assert.ok(audit.some(x=>x.action===action),action);
 });
