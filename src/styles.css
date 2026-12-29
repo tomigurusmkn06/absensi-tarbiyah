@@ -185,3 +185,21 @@
 .archive-tabs button{display:flex;align-items:center;justify-content:center;gap:5px}
 .archive-tabs button span{font-size:11px;background:#dbe7df;border-radius:20px;padding:2px 7px}
 .archived-report small{display:block;white-space:normal;overflow-wrap:anywhere}
+
+/* Current tarbiyah level: readable in the group cards and monitoring table. */
+.marhalah-label{display:flex;align-items:flex-start;gap:7px;color:var(--green);font-size:13px;line-height:1.45;padding:8px 10px;border-radius:8px;background:var(--soft);width:fit-content;max-width:100%;overflow-wrap:anywhere}
+.marhalah-label svg,.monitor-meta svg{flex:none;margin-top:1px}
+.marhalah-label span{min-width:0}
+.group-banner .group-marhalah{margin-top:8px;overflow-wrap:anywhere}
+.group-marhalah strong{min-width:0;overflow-wrap:anywhere}
+.group-banner>div:first-child{min-width:0}
+.marhalah-cell{max-width:230px;overflow-wrap:anywhere;white-space:normal}
+.login-group-context{align-items:flex-start}
+.login-group-context>div{min-width:0;overflow-wrap:anywhere}
+.monitor-marhalah-filter{max-width:320px;width:100%;margin-bottom:4px}
+.monitor-record .mobile-record-top{align-items:flex-start}
+.monitor-record .mobile-record-top>b{min-width:0;overflow-wrap:anywhere}
+.monitor-record .mobile-record-top>.badge{flex-shrink:0}
+.monitor-meta{display:flex;flex-direction:column;gap:5px;color:var(--muted);font-size:13px}
+.monitor-meta span{display:flex;align-items:center;gap:7px;overflow-wrap:anywhere}
+.monitor-record .mobile-record-footer{justify-content:flex-end}
