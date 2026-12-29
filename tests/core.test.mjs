@@ -7,7 +7,7 @@ import {build} from 'esbuild';
 const bundle=await build({entryPoints:['worker/index.ts'],bundle:true,platform:'node',format:'esm',write:false});
 const {default:app}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 class DB {
-  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
+  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql','0005_group_marhalah.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
   prepare(sql){const db=this.db;return {bind(...args){const s=db.prepare(sql);return {async all(){return{results:s.all(...args)}},async first(){return s.get(...args)||null},async run(){return s.run(...args)}}}}}
   async batch(stmts){this.db.exec('BEGIN');try{const out=[];for(const s of stmts)out.push(await s.run());this.db.exec('COMMIT');return out;}catch(e){this.db.exec('ROLLBACK');throw e;}}
 }
@@ -175,4 +175,51 @@ test('PWA manifest dan ikon publik mengikuti logo admin, dengan ukuran yang bena
   assert.equal((await read('/api/pwa/invalid.png')).status,404);
   await request('/admin/branding',{color:'#065F46',logo:null},admin);
   assert.equal((await (await read('/api/pwa/manifest.webmanifest')).json()).icons[0].src,'/icons/icon-192.png');
+});
+
+test('Migrasi marhalah menjaga kelompok, peserta, PIN dan riwayat lama',()=>{
+  const db=new DatabaseSync(':memory:');
+  for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql'])db.exec(readFileSync('migrations/'+f,'utf8'));
+  db.exec(`
+    INSERT INTO teachers(id,name) VALUES('t','Pengajar Lama');
+    INSERT INTO groups(id,name,teacher_id,leader,weekday,meeting_time,pin_hash) VALUES('g','Kelompok Lama','t','Ketua Lama',1,'19:30','hash-lama');
+    INSERT INTO members(id,name,gender) VALUES('p','Peserta Lama','L');
+    INSERT INTO memberships(id,member_id,group_id,joined_on) VALUES('a','p','g','2026-01-01');
+    INSERT INTO meetings(id,group_id,week_start,meeting_date,teacher_name,reporter,state,surah,verse,material) VALUES('m','g','2026-01-05','2026-01-05','Pengajar Lama','Ketua Lama','held',1,7,'Materi lama');
+    INSERT INTO attendance(meeting_id,member_id,status) VALUES('m','p','H');
+  `);
+  const before=db.prepare('SELECT * FROM groups WHERE id=?').get('g');
+  db.exec(readFileSync('migrations/0005_group_marhalah.sql','utf8'));
+  const after=db.prepare('SELECT * FROM groups WHERE id=?').get('g');
+  assert.deepEqual({...after},{...before,marhalah:null});
+  assert.equal(db.prepare('SELECT group_id FROM memberships WHERE member_id=?').get('p').group_id,'g');
+  assert.equal(db.prepare('SELECT material FROM meetings WHERE id=?').get('m').material,'Materi lama');
+  assert.equal(db.prepare('SELECT status FROM attendance WHERE meeting_id=?').get('m').status,'H');
+  db.close();
+});
+
+test('Marhalah dapat dibuat, diubah, dilihat dan dikosongkan tanpa mengubah laporan',async()=>{
+  const teacher=(await request('/admin/teachers',{name:'Pengajar Marhalah'},admin,201)).value.id;
+  const draft={name:'Kelompok Marhalah',leader:'Ketua Marhalah',teacher_id:teacher,weekday:1,meeting_time:'19:30',pin:'753159'};
+  await request('/admin/groups',{...draft,marhalah:42},admin,400);
+  await request('/admin/groups',{...draft,marhalah:'x'.repeat(101)},admin,400);
+  const id=(await request('/admin/groups',{...draft,marhalah:'  Tingkatan uji 1  '},admin,201)).value.id;
+  const adminPath='/admin/groups/'+id;
+  let d=(await request(adminPath,undefined,admin)).value;
+  assert.equal(d.group.marhalah,'Tingkatan uji 1');
+  assert.equal((await request('/admin/overview',undefined,admin)).value.groups.find(g=>g.id===id).marhalah,'Tingkatan uji 1');
+  assert.equal((await request('/public/groups')).value.find(g=>g.id===id).marhalah,'Tingkatan uji 1');
+  const session=(await request('/login/group',{group:id,pin:'753159'})).cookie;
+  assert.equal((await request('/portal/overview',undefined,session)).value.group.marhalah,'Tingkatan uji 1');
+  await request(adminPath+'/update',{...draft,marhalah:'Tingkatan uji 2'},session,401);
+  await request(adminPath+'/update',{...draft,marhalah:'x'.repeat(101)},admin,400);
+  await request(adminPath+'/update',{...draft,marhalah:'Tingkatan uji 2'},admin);
+  assert.equal((await request('/portal/overview',undefined,session)).value.group.marhalah,'Tingkatan uji 2');
+  // Older clients can edit a group without accidentally clearing the new property.
+  await request(adminPath+'/update',{...draft,leader:'Ketua pengganti'},admin);
+  assert.equal((await request(adminPath,undefined,admin)).value.group.marhalah,'Tingkatan uji 2');
+  await request(adminPath+'/update',{...draft,marhalah:'   '},admin);
+  assert.equal((await request(adminPath,undefined,admin)).value.group.marhalah,null);
+  const audit=(await request('/admin/audit',undefined,admin)).value;
+  assert.ok(audit.some(x=>x.action==='group.edit'&&x.target_id===id&&JSON.parse(x.after_json).marhalah==='Tingkatan uji 2'));
 });
