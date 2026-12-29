@@ -7,7 +7,7 @@ import {build} from 'esbuild';
 const bundle=await build({entryPoints:['worker/index.ts'],bundle:true,platform:'node',format:'esm',write:false});
 const {default:app}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 class DB {
-  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql','0005_group_marhalah.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
+  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql','0005_group_marhalah.sql','0006_group_names_per_teacher.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
   prepare(sql){const db=this.db;return {bind(...args){const s=db.prepare(sql);return {async all(){return{results:s.all(...args)}},async first(){return s.get(...args)||null},async run(){return s.run(...args)}}}}}
   async batch(stmts){this.db.exec('BEGIN');try{const out=[];for(const s of stmts)out.push(await s.run());this.db.exec('COMMIT');return out;}catch(e){this.db.exec('ROLLBACK');throw e;}}
 }
@@ -234,7 +234,7 @@ test('PIN alfanumerik: kompatibilitas PIN lama, validasi, keunikan dan reset',as
   const legacyPin='001287';
   const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(fixture.APP_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);
   const hash=Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode('pin:'+legacyPin))).toString('hex');
-  fixture.DB.db.prepare('INSERT INTO groups(id,name,teacher_id,leader,weekday,meeting_time,pin_hash) VALUES(?,?,?,?,?,?,?)').run('legacy','Kelompok Lama',teacher,'Ketua Lama',1,'19:30',hash);
+  fixture.DB.db.prepare('INSERT INTO groups(id,legacy_name,name,teacher_id,leader,weekday,meeting_time,pin_hash) VALUES(?,?,?,?,?,?,?,?)').run('legacy','legacy-pin-key','Kelompok Lama',teacher,'Ketua Lama',1,'19:30',hash);
   const legacy=(await call('/login/group',{group:'legacy',pin:legacyPin})).cookie;
   assert.equal((await call('/portal/overview',undefined,legacy)).value.group.name,'Kelompok Lama');
   assert.equal(fixture.DB.db.prepare('SELECT pin_hash FROM groups WHERE id=?').get('legacy').pin_hash,hash);
@@ -277,4 +277,89 @@ test('PIN alfanumerik: kompatibilitas PIN lama, validasi, keunikan dan reset',as
   for(let i=0;i<8;i++)await call('/login/group',{group:longer,pin:'Wrong8'},'',401);
   for(let i=0;i<3;i++)await call('/login/group',{group:longer,pin:'Wrong8'},'',401);
   await call('/login/group',{group:longer,pin:'Wrong8'},'',429);
+});
+
+test('Migrasi nama kelompok mempertahankan semua data, indeks, PIN, dan foreign key',()=>{
+  const db=new DatabaseSync(':memory:');
+  for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql','0005_group_marhalah.sql'])db.exec(readFileSync('migrations/'+f,'utf8'));
+  db.exec(`
+    INSERT INTO teachers(id,name) VALUES('t1','Pengajar Satu'),('t2','Pengajar Dua');
+    INSERT INTO groups(id,name,teacher_id,leader,weekday,meeting_time,pin_hash,pin_version,marhalah) VALUES('g','Kelompok Sama','t1','Ketua Lama',4,'18:30','hash-lama',3,'Tamhidiyah');
+    INSERT INTO members(id,name,gender) VALUES('p','Peserta Lama','L');
+    INSERT INTO memberships(id,member_id,group_id,joined_on) VALUES('a','p','g','2026-01-01');
+    INSERT INTO meetings(id,group_id,week_start,meeting_date,teacher_name,reporter,state,surah,verse,material) VALUES('m','g','2026-01-05','2026-01-05','Pengajar Satu','Ketua Lama','held',1,7,'Materi lama');
+    INSERT INTO attendance(meeting_id,member_id,status) VALUES('m','p','H');
+    INSERT INTO audit_logs(id,group_id,actor,action,target_id) VALUES('l','g','Administrator','group.create','g');
+  `);
+  const before=db.prepare('SELECT * FROM groups WHERE id=?').get('g');
+  const tables=['teachers','members','memberships','meetings','attendance','audit_logs'];
+  const snapshot=Object.fromEntries(tables.map(t=>[t,db.prepare('SELECT * FROM '+t).all()]));
+  db.exec('BEGIN');db.exec(readFileSync('migrations/0006_group_names_per_teacher.sql','utf8'));db.exec('COMMIT');
+  const {legacy_name,...after}=db.prepare('SELECT * FROM groups WHERE id=?').get('g');
+  assert.equal(legacy_name,before.name);
+  assert.deepEqual({...after},{...before});
+  for(const t of tables)assert.deepEqual(db.prepare('SELECT * FROM '+t).all(),snapshot[t]);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  const insert=db.prepare('INSERT INTO groups(id,legacy_name,name,teacher_id,leader,weekday,meeting_time,pin_hash) VALUES(?,?,?,?,?,?,?,?)');
+  insert.run('g2','new-key','Kelompok Sama','t2','Ketua Dua',2,'20:00','hash-baru');
+  assert.throws(()=>insert.run('g3','another-key','kelompok sama','t2','Ketua Tiga',2,'20:00','hash-3'),/UNIQUE/);
+  assert.throws(()=>insert.run('g4','key4','Kelompok lain','t2','Ketua Empat',2,'20:00','hash-lama'),/UNIQUE/);
+  assert.throws(()=>db.prepare('UPDATE groups SET active=0 WHERE id=?').run('g'),/Kelompok masih memiliki anggota aktif/);
+  assert.throws(()=>db.prepare('UPDATE teachers SET active=0 WHERE id=?').run('t2'),/Pengajar masih membina kelompok aktif/);
+  assert.throws(()=>db.prepare('UPDATE groups SET name=? WHERE id=?').run('','g2'),/Nama kelompok wajib diisi/);
+  db.close();
+});
+
+test('Ketua dapat mengatur jadwal kelompok sendiri dan nama kelompok dapat sama pada pengajar berbeda',async()=>{
+  const fixture={...env,DB:new DB()};
+  const call=(path,body,cookie='',expected=200)=>request(path,body,cookie,expected,fixture);
+  const adm=(await call('/login/admin',{username:'admin',password:fixture.ADMIN_PASSWORD})).cookie;
+  const t1=(await call('/admin/teachers',{name:'Pengajar A'},adm,201)).value.id;
+  const t2=(await call('/admin/teachers',{name:'Pengajar B'},adm,201)).value.id;
+  const draft={name:'Al-Fatih',teacher_id:t1,leader:'Ketua A',weekday:1,meeting_time:'19:30',marhalah:'Tamhidiyah',pin:'Abc123X9'};
+  const a=(await call('/admin/groups',draft,adm,201)).value.id;
+  const b=(await call('/admin/groups',{...draft,teacher_id:t2,leader:'Ketua B',pin:'Abc124X9'},adm,201)).value.id;
+  assert.notEqual(a,b);
+  await call('/admin/groups',{...draft,name:'al-fatih',pin:'Abc125X9'},adm,400);
+  await call('/admin/groups',{...draft,teacher_id:t2,name:'Kelompok lain'},adm,400);
+  await call('/admin/groups/'+b+'/update',{...draft,pin:''},adm,400);
+  const list=(await call('/public/groups')).value;
+  assert.deepEqual(list.map(g=>({name:g.name,teacher:g.teacher})),[{name:'Al-Fatih',teacher:'Pengajar A'},{name:'Al-Fatih',teacher:'Pengajar B'}]);
+  assert.ok(list.every(g=>!('pin_hash' in g)&&!('legacy_name' in g)));
+  const ac=(await call('/login/group',{group:a,pin:draft.pin})).cookie;
+  const bc=(await call('/login/group',{group:b,pin:'Abc124X9'})).cookie;
+  const mid=(await call('/portal/members',{name:'Peserta A',gender:'L',joined_on:past(35)},ac,201)).value.id;
+  const report=(await call('/portal/meetings',{meeting_date:past(14),state:'held',surah:1,verse:7,material:'Materi sebelum jadwal diubah',attendance:[{member_id:mid,status:'H'}]},ac)).value;
+  const before=(await call('/portal/overview',undefined,ac)).value;
+  const other=(await call('/portal/overview',undefined,bc)).value;
+  await call('/portal/schedule',{weekday:3,meeting_time:'20:15'},'',401);
+  await call('/portal/schedule',{weekday:3,meeting_time:'20:15'},adm,401);
+  await call('/portal/schedule',{weekday:3,meeting_time:'20:15',group_id:b},ac,400);
+  await call('/portal/schedule',{weekday:3,meeting_time:'20:15',marhalah:'Other'},ac,400);
+  await call('/portal/schedule',{weekday:3,meeting_time:'20:15',teacher_id:t2},ac,400);
+  for(const invalid of [{weekday:0,meeting_time:'20:00'},{weekday:8,meeting_time:'20:00'},{weekday:true,meeting_time:'20:00'},{weekday:1.5,meeting_time:'20:00'},{weekday:3,meeting_time:'25:00'},{weekday:3,meeting_time:'19:60'},{weekday:3,meeting_time:'7:30'},{weekday:3,meeting_time:null},null]){
+    await call('/portal/schedule',invalid,ac,400);
+  }
+  const saved=(await call('/portal/schedule',{weekday:3,meeting_time:'20:15'},ac)).value;
+  assert.deepEqual(saved,{ok:true,weekday:3,meeting_time:'20:15'});
+  const updated=(await call('/portal/overview',undefined,ac)).value;
+  assert.deepEqual(updated.group,{...before.group,weekday:3,meeting_time:'20:15'});
+  assert.deepEqual(updated.meetings,before.meetings);
+  assert.deepEqual(updated.members,before.members);
+  assert.deepEqual((await call('/portal/overview',undefined,bc)).value,other);
+  const overview=(await call('/admin/overview',undefined,adm)).value;
+  assert.equal(overview.groups.find(g=>g.id===a).meeting_time,'20:15');
+  assert.equal(overview.groups.find(g=>g.id===a).weekday,3);
+  assert.equal(overview.members.find(m=>m.id===mid).group_teacher,'Pengajar A');
+  assert.equal(overview.meetings.find(m=>m.id===report.id).teacher_name,'Pengajar A');
+  const audit=(await call('/admin/audit',undefined,adm)).value.find(r=>r.action==='group.schedule_update');
+  assert.equal(audit.target_id,a);
+  assert.equal(audit.actor,'Portal kelompok — Ketua A');
+  assert.equal(audit.group_teacher,'Pengajar A');
+  assert.deepEqual(JSON.parse(audit.before_json),{weekday:1,meeting_time:'19:30'});
+  assert.deepEqual(JSON.parse(audit.after_json),{weekday:3,meeting_time:'20:15'});
+  // Existing credentials are unchanged; a no-op save does not generate duplicate audit logs.
+  await call('/login/group',{group:a,pin:draft.pin});
+  await call('/portal/schedule',{weekday:3,meeting_time:'20:15'},ac);
+  assert.equal((await call('/admin/audit',undefined,adm)).value.filter(r=>r.action==='group.schedule_update').length,1);
 });
