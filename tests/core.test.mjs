@@ -13,7 +13,7 @@ class DB {
 }
 const env={DB:new DB(),ADMIN_USERNAME:'admin',ADMIN_PASSWORD:'Test-Long-Password-Only',APP_SECRET:'For-In-Memory-Test-Only-long-secret-32-characters'};
 let admin='',group='',group2='';
-async function request(path,body,cookie='',expected=200){const r=await app.request('https://example.test/api'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','Cookie':cookie},body:body===undefined?undefined:JSON.stringify(body)},env);let value=await r.json();assert.equal(r.status,expected,JSON.stringify(value));return{value,cookie:r.headers.get('set-cookie')?.split(';')[0]||''}}
+async function request(path,body,cookie='',expected=200,fixture=env){const r=await app.request('https://example.test/api'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','Cookie':cookie},body:body===undefined?undefined:JSON.stringify(body)},fixture);let value=await r.json();assert.equal(r.status,expected,JSON.stringify(value));return{value,cookie:r.headers.get('set-cookie')?.split(';')[0]||''}}
 const current=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Makassar',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const past=n=>{const d=new Date(current+'T00:00:00Z');d.setUTCDate(d.getUTCDate()-n);return d.toISOString().slice(0,10)};
 test('pendataan, PIN, absensi, koreksi, pembatalan, perpindahan dan pembatasan data',async()=>{
@@ -222,4 +222,59 @@ test('Marhalah dapat dibuat, diubah, dilihat dan dikosongkan tanpa mengubah lapo
   assert.equal((await request(adminPath,undefined,admin)).value.group.marhalah,null);
   const audit=(await request('/admin/audit',undefined,admin)).value;
   assert.ok(audit.some(x=>x.action==='group.edit'&&x.target_id===id&&JSON.parse(x.after_json).marhalah==='Tingkatan uji 2'));
+});
+
+test('PIN alfanumerik: kompatibilitas PIN lama, validasi, keunikan dan reset',async()=>{
+  const fixture={...env,DB:new DB()};
+  const call=(path,body,cookie='',expected=200)=>request(path,body,cookie,expected,fixture);
+  const adminCookie=(await call('/login/admin',{username:'admin',password:fixture.ADMIN_PASSWORD})).cookie;
+  const teacher=(await call('/admin/teachers',{name:'Pengajar PIN'},adminCookie,201)).value.id;
+  const draft={name:'Kelompok Alpha',leader:'Ketua Alpha',teacher_id:teacher,weekday:1,meeting_time:'19:30',marhalah:'Tamhidiyah'};
+  // Pre-existing PIN encoded by v0.5, including the original HMAC namespace.
+  const legacyPin='001287';
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(fixture.APP_SECRET),{name:'HMAC',hash:'SHA-256'},false,['sign']);
+  const hash=Buffer.from(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode('pin:'+legacyPin))).toString('hex');
+  fixture.DB.db.prepare('INSERT INTO groups(id,name,teacher_id,leader,weekday,meeting_time,pin_hash) VALUES(?,?,?,?,?,?,?)').run('legacy','Kelompok Lama',teacher,'Ketua Lama',1,'19:30',hash);
+  const legacy=(await call('/login/group',{group:'legacy',pin:legacyPin})).cookie;
+  assert.equal((await call('/portal/overview',undefined,legacy)).value.group.name,'Kelompok Lama');
+  assert.equal(fixture.DB.db.prepare('SELECT pin_hash FROM groups WHERE id=?').get('legacy').pin_hash,hash);
+
+  const initialPin='AbC123';
+  const groupId=(await call('/admin/groups',{...draft,pin:initialPin},adminCookie,201)).value.id;
+  const session=(await call('/login/group',{group:groupId,pin:initialPin})).cookie;
+  await call('/login/group',{group:groupId,pin:'abc123'},'',401);
+  await call('/admin/groups',{...draft,name:'Duplikat PIN',pin:initialPin},adminCookie,400);
+  await call('/admin/groups',{...draft,name:'Duplikat Lama',pin:legacyPin},adminCookie,400);
+  const alphaOnly=(await call('/admin/groups',{...draft,name:'PIN Huruf',pin:'ABCDEFGH'},adminCookie,201)).value.id;
+  await call('/login/group',{group:alphaOnly,pin:'ABCDEFGH'});
+  const maxLength='AbCdEf123456';
+  const longer=(await call('/admin/groups',{...draft,name:'PIN Dua Belas',pin:maxLength},adminCookie,201)).value.id;
+  await call('/login/group',{group:longer,pin:maxLength});
+  for(const invalid of ['','abc12','AbCdEf1234567','ABC 123','ABC-123','ABC123\n','ＡＢＣ123',123456,null]){
+    await call('/admin/groups',{...draft,name:'PIN Invalid',pin:invalid},adminCookie,400);
+    await call('/admin/groups/'+groupId+'/pin',{pin:invalid},adminCookie,400);
+    await call('/login/group',{group:groupId,pin:invalid},'',400);
+  }
+  await call('/admin/groups/'+groupId+'/pin',{pin:legacyPin},adminCookie,400);
+  await call('/admin/groups/'+groupId+'/pin',{pin:'New987a'},session,401);
+  const replacementPin='New987a';
+  await call('/admin/groups/'+groupId+'/pin',{pin:replacementPin},adminCookie);
+  await call('/portal/overview',undefined,session,401);
+  await call('/login/group',{group:groupId,pin:initialPin},'',401);
+  const replacement=(await call('/login/group',{group:groupId,pin:replacementPin})).cookie;
+  const detail=(await call('/portal/overview',undefined,replacement)).value;
+  assert.equal(detail.group.marhalah,'Tamhidiyah');
+  assert.ok(!('pin_hash' in detail.group));
+  const stored=fixture.DB.db.prepare('SELECT pin_hash,pin_version FROM groups WHERE id=?').get(groupId);
+  assert.match(stored.pin_hash,/^[a-f0-9]{64}$/);
+  assert.equal(stored.pin_version,2);
+  const audit=JSON.stringify((await call('/admin/audit',undefined,adminCookie)).value);
+  assert.ok(!audit.includes(initialPin)&&!audit.includes(replacementPin));
+  // A numeric reset remains supported.
+  await call('/admin/groups/'+groupId+'/pin',{pin:'008942'},adminCookie);
+  await call('/login/group',{group:groupId,pin:'008942'});
+  // Login throttling still applies to alphanumeric credentials.
+  for(let i=0;i<8;i++)await call('/login/group',{group:longer,pin:'Wrong8'},'',401);
+  for(let i=0;i<3;i++)await call('/login/group',{group:longer,pin:'Wrong8'},'',401);
+  await call('/login/group',{group:longer,pin:'Wrong8'},'',429);
 });
