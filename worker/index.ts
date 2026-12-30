@@ -2,6 +2,7 @@ import {Hono, type Context} from 'hono';
 import {getCookie,setCookie,deleteCookie} from 'hono/cookie';
 import {today,validDate,weekStart,plusDays} from '../shared/dates';
 import {surahs} from '../shared/surahs';
+import {loadMemberReport} from './member-report';
 import {makeLauncherIcon,brandingVersion} from './pwa-icons';
 type Env={DB:D1Database;ADMIN_USERNAME:string;ADMIN_PASSWORD:string;APP_SECRET:string};
 type Auth={role:'admin'|'group';group?:string;version?:number;exp:number};
@@ -98,6 +99,42 @@ const participantStatsSql=`SELECT m.id,m.name,m.gender,m.phone,m.archived_on,x.g
 async function getGroup(c:C,id:string){const g=await one(c,'SELECT g.id,g.name,g.marhalah,g.teacher_id,g.leader,g.weekday,g.meeting_time,g.active,t.name teacher,t.active teacher_active FROM groups g JOIN teachers t ON t.id=g.teacher_id WHERE g.id=?',id);if(!g)throw fail('Kelompok tidak ditemukan.',404);return g;}
 async function activeGroup(c:C,id:string){const g=await getGroup(c,id);if(!g.active)throw fail('Kelompok sudah diarsipkan. Aktifkan kembali sebelum melanjutkan.',409);return g;}
 async function groupOverview(c:C,id:string){const g=await getGroup(c,id);const [members,meetings,deletedMeetings]=await Promise.all([rows(c,participantStatsSql.replaceAll('AND mm.deleted_at IS NULL','AND mm.deleted_at IS NULL AND mm.group_id=x.group_id')+' WHERE x.group_id=? AND '+latestMembership+' ORDER BY m.archived_on IS NOT NULL,m.name',id),rows(c,meetingsSql+' WHERE m.group_id=? AND m.deleted_at IS NULL ORDER BY meeting_date DESC LIMIT 200',id),rows(c,meetingsSql+' WHERE m.group_id=? AND m.deleted_at IS NOT NULL ORDER BY meeting_date DESC LIMIT 100',id)]);return c.json({group:g,members,meetings,deletedMeetings});}
+// The report link is separate from administrator and group authentication.
+async function reportShare(c:C){return await one(c,'SELECT key_id,pin_hash,expires_on,show_attendance FROM member_report_share WHERE id=1');}
+function shareIsActive(r:any){return !!r?.key_id&&(!r.expires_on||r.expires_on>=today());}
+async function shareInfo(c:C,r:any){const active=shareIsActive(r);return {active,expired:!!r?.key_id&&!active,token:active?await mac(c,'member-report-link:'+r.key_id):null,protected:!!r?.pin_hash,expires_on:r?.expires_on||null,show_attendance:r?.show_attendance!==0};}
+app.get('/api/admin/member-report',async c=>c.json(await loadMemberReport(c.env.DB,true)));
+app.get('/api/admin/member-report/share',async c=>c.json(await shareInfo(c,await reportShare(c))));
+app.post('/api/admin/member-report/share',async c=>{
+  const b=await body(c),old=await reportShare(c);
+  if(!b||typeof b!=='object'||Array.isArray(b))throw fail('Pengaturan laporan tidak valid.');
+  if(b.action==='revoke'){
+    await c.env.DB.batch([stmt(c,'UPDATE member_report_share SET key_id=NULL,pin_hash=NULL,expires_on=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=1'),log(c,null,'Administrator','member_report.revoke','member-report',null,{active:false})]);
+    return c.json(await shareInfo(c,await reportShare(c)));
+  }
+  if(b.action!=='create'||typeof b.show_attendance!=='boolean')throw fail('Pengaturan laporan tidak valid.');
+  const key_id=uid(),expires_on=b.expires_on?date(b.expires_on):null;
+  if(expires_on&&expires_on<today())throw fail('Tanggal akhir tidak boleh sudah lewat.');
+  const pin=b.pin===null||b.pin===''?null:validPin(b.pin),pin_hash=pin?await mac(c,'member-report-pin:'+key_id+':'+pin):null;
+  const settings={protected:!!pin_hash,expires_on,show_attendance:b.show_attendance};
+  await c.env.DB.batch([stmt(c,'UPDATE member_report_share SET key_id=?,pin_hash=?,expires_on=?,show_attendance=?,updated_at=CURRENT_TIMESTAMP WHERE id=1',key_id,pin_hash,expires_on,b.show_attendance?1:0),log(c,null,'Administrator',old?.key_id?'member_report.rotate':'member_report.create','member-report',null,settings)]);
+  return c.json(await shareInfo(c,await reportShare(c)));
+});
+app.post('/api/shared/member-report',async c=>{
+  c.header('Referrer-Policy','no-referrer');c.header('X-Robots-Tag','noindex, nofollow');c.header('Cache-Control','no-store');
+  const b=await body(c);
+  if(!b||typeof b.token!=='string'||!/^[a-f0-9]{64}$/.test(b.token))throw fail('Link laporan tidak tersedia atau sudah tidak aktif.',404);
+  const r=await reportShare(c);
+  if(!shareIsActive(r)||!equal(b.token,await mac(c,'member-report-link:'+r.key_id)))throw fail('Link laporan tidak tersedia atau sudah tidak aktif.',404);
+  if(r.pin_hash){
+    if(typeof b.pin!=='string'||!b.pin)throw fail('Masukkan PIN khusus laporan.',401);
+    const ip=c.req.header('CF-Connecting-IP')||'local';
+    await throttle(c,'report-pin:'+r.key_id+':'+ip,12);
+    await throttle(c,'report-pin-total:'+r.key_id,90);
+    if(!/^[A-Za-z0-9]{6,12}$/.test(b.pin)||!equal(await mac(c,'member-report-pin:'+r.key_id+':'+b.pin),r.pin_hash))throw fail('PIN laporan salah.',401);
+  }
+  return c.json(await loadMemberReport(c.env.DB,r.show_attendance===1));
+});
 app.post('/api/admin/branding',async c=>{const b=await body(c);if(typeof b.color!=='string'||!/^#[0-9a-fA-F]{6}$/.test(b.color))throw fail('Kode warna tidak valid.');const color=b.color.toUpperCase(),logo=validLogo(b.logo),before=await getBranding(c);await c.env.DB.batch([stmt(c,'UPDATE app_branding SET color=?,logo_data=?,updated_at=CURRENT_TIMESTAMP WHERE id=1',color,logo),log(c,null,'Administrator','branding.update','1',{color:before.color,has_logo:!!before.logo},{color,has_logo:!!logo})]);return c.json({color,logo});});
 app.get('/api/admin/overview',async c=>{const [teachers,groups,members,meetings]=await Promise.all([rows(c,'SELECT * FROM teachers ORDER BY name'),rows(c,groupListSql),rows(c,participantStatsSql+' WHERE '+latestMembership+' ORDER BY m.archived_on IS NOT NULL,m.name'),rows(c,meetingsSql+' WHERE m.deleted_at IS NULL ORDER BY meeting_date DESC LIMIT 500')]);return c.json({teachers,groups,members,meetings,today:today()});});
 app.post('/api/admin/teachers',async c=>{const b=await body(c),id=uid(),t={name:req(b.name,'Nama pengajar'),phone:phone(b.phone)};await c.env.DB.batch([stmt(c,'INSERT INTO teachers(id,name,phone) VALUES(?,?,?)',id,t.name,t.phone),log(c,null,'Administrator','teacher.create',id,null,t)]);return c.json({id},201);});

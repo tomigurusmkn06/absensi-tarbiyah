@@ -7,7 +7,7 @@ import {build} from 'esbuild';
 const bundle=await build({entryPoints:['worker/index.ts'],bundle:true,platform:'node',format:'esm',write:false});
 const {default:app}=await import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
 class DB {
-  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql','0005_group_marhalah.sql','0006_group_names_per_teacher.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
+  constructor(){this.db=new DatabaseSync(':memory:');for(const f of ['0001_initial.sql','0002_unique_pin.sql','0003_branding.sql','0004_master_lifecycle.sql','0005_group_marhalah.sql','0006_group_names_per_teacher.sql','0007_member_report_share.sql'])this.db.exec(readFileSync('migrations/'+f,'utf8'));}
   prepare(sql){const db=this.db;return {bind(...args){const s=db.prepare(sql);return {async all(){return{results:s.all(...args)}},async first(){return s.get(...args)||null},async run(){return s.run(...args)}}}}}
   async batch(stmts){this.db.exec('BEGIN');try{const out=[];for(const s of stmts)out.push(await s.run());this.db.exec('COMMIT');return out;}catch(e){this.db.exec('ROLLBACK');throw e;}}
 }
@@ -362,4 +362,100 @@ test('Ketua dapat mengatur jadwal kelompok sendiri dan nama kelompok dapat sama 
   await call('/login/group',{group:a,pin:draft.pin});
   await call('/portal/schedule',{weekday:3,meeting_time:'20:15'},ac);
   assert.equal((await call('/admin/audit',undefined,adm)).value.filter(r=>r.action==='group.schedule_update').length,1);
+});
+
+test('Periode kehadiran tiga bulan kalender, termasuk akhir bulan dan tahun kabisat',async()=>{
+  const module=await build({entryPoints:['worker/member-report.ts'],bundle:true,platform:'node',format:'esm',write:false});
+  const {reportWindow}=await import('data:text/javascript;base64,'+Buffer.from(module.outputFiles[0].contents).toString('base64'));
+  assert.deepEqual(reportWindow('2026-05-31'),{from:'2026-02-28',to:'2026-05-31'});
+  assert.deepEqual(reportWindow('2024-05-31'),{from:'2024-02-29',to:'2024-05-31'});
+  assert.deepEqual(reportWindow('2026-01-15'),{from:'2025-10-15',to:'2026-01-15'});
+  assert.deepEqual(reportWindow('2026-12-30'),{from:'2026-09-30',to:'2026-12-30'});
+});
+test('Laporan anggota aktif, kehadiran 3 bulan pada kelompok sekarang, akses link dan kerahasiaan',async()=>{
+  const fixture={...env,DB:new DB()};
+  const call=(path,body,cookie='',expected=200)=>request(path,body,cookie,expected,fixture);
+  const adm=(await call('/login/admin',{username:'admin',password:fixture.ADMIN_PASSWORD})).cookie;
+  const t1=(await call('/admin/teachers',{name:'Pengajar A'},adm,201)).value.id;
+  const t2=(await call('/admin/teachers',{name:'Pengajar B'},adm,201)).value.id;
+  const draft={name:'Al-Fatih',teacher_id:t1,leader:'Ketua A',weekday:1,meeting_time:'19:30',marhalah:'Tamhidiyah',pin:'Rpt123A8'};
+  const a=(await call('/admin/groups',draft,adm,201)).value.id;
+  const b=(await call('/admin/groups',{...draft,teacher_id:t2,marhalah:'Ta-rifiyah',pin:'Rpt124B8'},adm,201)).value.id;
+  const empty=(await call('/admin/groups',{...draft,name:'Kosong',marhalah:null,pin:'Rpt125C8'},adm,201)).value.id;
+  const archived=(await call('/admin/groups',{...draft,name:'Arsip',pin:'Rpt126D8'},adm,201)).value.id;
+  await call('/admin/groups/'+archived+'/archive',{},adm);
+  const ac=(await call('/login/group',{group:a,pin:draft.pin})).cookie;
+  const bc=(await call('/login/group',{group:b,pin:'Rpt124B8'})).cookie;
+  const p=(await call('/portal/members',{name:'Anggota Aktif',gender:'L',phone:'081234567890',joined_on:past(200)},ac,201)).value.id;
+  const zero=(await call('/portal/members',{name:'Belum Absen',gender:'L',joined_on:past(30)},ac,201)).value.id;
+  const transfer=(await call('/portal/members',{name:'Pindahan',gender:'P',joined_on:past(180)},bc,201)).value.id;
+  const removed=(await call('/portal/members',{name:'Anggota Arsip',gender:'P',joined_on:past(40)},ac,201)).value.id;
+  await call('/admin/members/'+removed+'/archive',{},adm);
+  const db=fixture.DB.db;
+  // Distinct dates, and raw fixture records exercise boundary, cancellation, and archive exclusions.
+  const [y,m,d]=current.split('-').map(Number);
+  const dt=new Date(Date.UTC(y,m-4,1)),limit=new Date(Date.UTC(dt.getUTCFullYear(),dt.getUTCMonth()+1,0)).getUTCDate();
+  dt.setUTCDate(Math.min(d,limit));const from=dt.toISOString().slice(0,10);
+  const dayShift=(str,n)=>{const v=new Date(str+'T00:00:00Z');v.setUTCDate(v.getUTCDate()+n);return v.toISOString().slice(0,10)};
+  const insert=db.prepare("INSERT INTO meetings(id,group_id,week_start,meeting_date,teacher_name,reporter,state,reason,deleted_at) VALUES(?,?,?,?,?,?,?,?,?)");
+  const add=(id,group,dt,state='held',deleted=null)=>insert.run(id,group,dt,dt,group===a?'Pengajar A':'Pengajar B','Ketua',state,state==='cancelled'?'Libur':null,deleted);
+  const record=db.prepare('INSERT INTO attendance(meeting_id,member_id,status) VALUES(?,?,?)');
+  add('t-boundary',a,from);record.run('t-boundary',p,'H');
+  add('t-recent-h',a,past(7));record.run('t-recent-h',p,'H');
+  add('t-recent-s',a,past(14));record.run('t-recent-s',p,'S');
+  add('t-recent-i',a,past(21));record.run('t-recent-i',p,'I');
+  add('t-recent-a',a,past(28));record.run('t-recent-a',p,'A');
+  add('t-old',a,dayShift(from,-1));record.run('t-old',p,'H');
+  add('t-future',a,dayShift(current,1));record.run('t-future',p,'H');
+  add('t-cancel',a,past(35),'cancelled');record.run('t-cancel',p,'H');
+  add('t-deleted',a,past(42),'held',current);record.run('t-deleted',p,'H');
+  add('t-prev-group',b,past(48));record.run('t-prev-group',transfer,'H');
+  await call('/admin/members/'+transfer+'/transfer',{group_id:a,date:past(2)},adm);
+  await call('/admin/member-report',undefined,'',401);
+  await call('/admin/member-report',undefined,ac,401);
+  const report=(await call('/admin/member-report',undefined,adm)).value;
+  assert.deepEqual(report.period,{from,to:current});
+  const one=report.groups.find(g=>g.name==='Al-Fatih'&&g.teacher==='Pengajar A');
+  assert.equal(one.marhalah,'Tamhidiyah');
+  assert.deepEqual(one.members.find(x=>x.name==='Anggota Aktif'),{name:'Anggota Aktif',present:2,total:5,rate:40});
+  assert.deepEqual(one.members.find(x=>x.name==='Belum Absen'),{name:'Belum Absen',present:0,total:0,rate:null});
+  assert.deepEqual(one.members.find(x=>x.name==='Pindahan'),{name:'Pindahan',present:0,total:0,rate:null});
+  assert.ok(!one.members.some(x=>x.name==='Anggota Arsip'));
+  assert.equal(report.groups.find(g=>g.name==='Al-Fatih'&&g.teacher==='Pengajar B').members.length,0);
+  assert.equal(report.groups.find(g=>g.name==='Kosong').members.length,0);
+  assert.ok(!report.groups.some(g=>g.name==='Arsip'));
+  assert.ok(!JSON.stringify(report).includes('081234567890'));
+  assert.ok(report.groups.every(g=>Object.keys(g).sort().join(',')==='marhalah,members,name,teacher'));
+  await call('/admin/member-report/share',undefined,ac,401);
+  await call('/admin/member-report/share',{action:'create',pin:null,show_attendance:true},ac,401);
+  await call('/shared/member-report',{token:'a'.repeat(64)},'',404);
+  await call('/admin/member-report/share',{action:'create',pin:'abc',show_attendance:true},adm,400);
+  await call('/admin/member-report/share',{action:'create',pin:null,show_attendance:true,expires_on:past(1)},adm,400);
+  const cfg=(await call('/admin/member-report/share',{action:'create',pin:'Report88',show_attendance:true},adm)).value;
+  assert.ok(cfg.active&&cfg.protected&&/^[a-f0-9]{64}$/.test(cfg.token));
+  assert.ok(!JSON.stringify(cfg).includes('Report88'));
+  assert.equal((await call('/admin/member-report/share',undefined,adm)).value.token,cfg.token);
+  await call('/shared/member-report',{token:cfg.token},'',401);
+  await call('/shared/member-report',{token:cfg.token,pin:'Wrong123'},'',401);
+  const publicReport=(await call('/shared/member-report',{token:cfg.token,pin:'Report88'})).value;
+  assert.deepEqual(publicReport,report);
+  assert.equal((await call('/admin/groups/'+a,undefined,'',401)).value.error,'Login administrator diperlukan.');
+  const response=await app.request('https://example.test/api/shared/member-report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:cfg.token,pin:'Report88'})},fixture);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  assert.equal(response.headers.get('x-robots-tag'),'noindex, nofollow');
+  const audit=JSON.stringify((await call('/admin/audit',undefined,adm)).value);
+  assert.ok(!audit.includes(cfg.token)&&!audit.includes('Report88'));
+  const names=(await call('/admin/member-report/share',{action:'create',pin:null,show_attendance:false},adm)).value;
+  assert.notEqual(names.token,cfg.token);
+  await call('/shared/member-report',{token:cfg.token,pin:'Report88'},'',404);
+  const shared=(await call('/shared/member-report',{token:names.token})).value;
+  assert.equal(shared.show_attendance,false);assert.ok(shared.groups.every(g=>g.members.every(x=>Object.keys(x).join(',')==='name')));
+  db.prepare('UPDATE member_report_share SET expires_on=? WHERE id=1').run(past(1));
+  await call('/shared/member-report',{token:names.token},'',404);
+  const exp=(await call('/admin/member-report/share',undefined,adm)).value;
+  assert.ok(exp.expired&&!exp.active&&exp.token===null);
+  const fresh=(await call('/admin/member-report/share',{action:'create',pin:null,show_attendance:true},adm)).value;
+  await call('/shared/member-report',{token:fresh.token});
+  await call('/admin/member-report/share',{action:'revoke'},adm);
+  await call('/shared/member-report',{token:fresh.token},'',404);
 });
